@@ -241,6 +241,74 @@ impl GreyImage {
     }
 }
 
+/// The ink coverage of a bilevel (1-bit) raster — scanned line art, a bitmap-mode TIFF — as a
+/// 1-bit DeviceGray image (1 = ink), painted into the luminosity mask a bitmap image is drawn
+/// through (black takes the swatch, white is transparent). It keeps the scan's own pixels at
+/// one bit each: an 8-bit coverage copy is eight times the samples, and decoding the scan to
+/// RGBA for it is past the 1 GiB decode budget at 2400 ppi. Rows are packed most significant
+/// bit first, padded to a byte.
+#[derive(Clone, Hash)]
+pub(super) struct BilevelImage {
+    bits: Arc<Vec<u8>>,
+    size: (u32, u32),
+}
+
+impl BilevelImage {
+    /// `None` unless `data` is a 1-bit raster that decodes. It is decoded as one grey byte a
+    /// pixel, not RGBA, so a 2400 ppi page (about 340 million pixels) still goes in; the same
+    /// 1 GiB budget applies to the grey copy.
+    pub(super) fn coverage(data: &[u8]) -> Option<Self> {
+        let info = craft_image_codecs::inspect_raster(data).ok().flatten()?;
+        if !matches!(info.color_type, craft_image_codecs::RasterColorType::Bitmap)
+            || u64::from(info.width).saturating_mul(u64::from(info.height)) > 1 << 30
+        {
+            return None;
+        }
+        let img = craft_image_codecs::decode(data).ok()?;
+        if !img.layout().is_gray() || img.layout().has_alpha() {
+            return None;
+        }
+        let img = img.convert(craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8);
+        let (w, h) = (img.width(), img.height());
+        let (wu, hu) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
+        if wu == 0 || hu == 0 || img.data().len() != wu.checked_mul(hu)? {
+            return None;
+        }
+        let row = wu.div_ceil(8);
+        let mut bits = vec![0u8; row.checked_mul(hu)?];
+        for (y, line) in img.data().chunks_exact(wu).enumerate() {
+            let out = &mut bits[y * row..(y + 1) * row];
+            for (x, v) in line.iter().enumerate() {
+                if *v < 128 {
+                    out[x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+        }
+        Some(Self { bits: Arc::new(bits), size: (w, h) })
+    }
+}
+
+impl krilla::image::CustomImage for BilevelImage {
+    fn color_channel(&self) -> &[u8] {
+        &self.bits
+    }
+    fn alpha_channel(&self) -> Option<&[u8]> {
+        None
+    }
+    fn bits_per_component(&self) -> krilla::image::BitsPerComponent {
+        krilla::image::BitsPerComponent::One
+    }
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+    fn icc_profile(&self) -> Option<&[u8]> {
+        None
+    }
+    fn color_space(&self) -> krilla::image::ImageColorspace {
+        krilla::image::ImageColorspace::Luma
+    }
+}
+
 impl krilla::image::CustomImage for GreyImage {
     fn color_channel(&self) -> &[u8] {
         &self.grey

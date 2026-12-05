@@ -437,10 +437,25 @@ fn a_cut_off_image_is_skipped_not_fatal() {
     }
 }
 
+/// A 1-bit page at 2400 ppi is past the RGBA budget (#1586) but goes in, as 1-bit: it is never
+/// decoded to RGBA.
+#[test]
+fn a_one_bit_page_past_the_rgba_budget_goes_in() {
+    let side = 16_385;
+    let mut d = doc_with_text("still here");
+    place(&mut d, blank_png(side), (side, side));
+    let r = export_pdf_with_report(&d, &Cache::new(), &PdfOptions::default()).unwrap();
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let images = image_depths(&r.bytes);
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].0, 1);
+}
+
 /// A raster past the RGBA budget is skipped with a warning, also when images are recompressed (#1586).
+/// (A 1-bit one is decoded as grey bytes, so it takes four times the pixels to be past it.)
 #[test]
 fn an_image_past_the_decode_budget_is_skipped_with_a_warning() {
-    let side = 16_385;
+    let side = 32_769;
     let mut d = doc_with_text("still here");
     place(&mut d, blank_png(side), (side, side));
     for compress_images in [false, true] {
@@ -463,6 +478,108 @@ fn image_xobjects(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
             (cs, s.decoded().expect("decode").into_owned())
         })
         .collect()
+}
+
+/// A 1-bit TIFF (BlackIsZero, uncompressed), `rows` packed most significant bit first.
+fn bilevel_tiff(w: u32, h: u32, rows: &[u8]) -> Vec<u8> {
+    let entries: [(u16, u16, u32); 9] = [
+        (256, 4, w),                  // ImageWidth
+        (257, 4, h),                  // ImageLength
+        (258, 3, 1),                  // BitsPerSample
+        (259, 3, 1),                  // Compression: none
+        (262, 3, 1),                  // PhotometricInterpretation: BlackIsZero
+        (273, 4, 8 + 2 + 9 * 12 + 4), // StripOffsets: right after the IFD
+        (277, 3, 1),                  // SamplesPerPixel
+        (278, 4, h),                  // RowsPerStrip
+        (279, 4, rows.len() as u32),  // StripByteCounts
+    ];
+    let mut b = b"II*\0".to_vec();
+    b.extend(8u32.to_le_bytes());
+    b.extend((entries.len() as u16).to_le_bytes());
+    for (tag, kind, value) in entries {
+        b.extend(tag.to_le_bytes());
+        b.extend(kind.to_le_bytes());
+        b.extend(1u32.to_le_bytes());
+        if kind == 3 {
+            b.extend((value as u16).to_le_bytes());
+            b.extend([0, 0]);
+        } else {
+            b.extend(value.to_le_bytes());
+        }
+    }
+    b.extend(0u32.to_le_bytes());
+    b.extend(rows);
+    b
+}
+
+/// A 1-bit grey PNG of `rows` (packed most significant bit first, 1 = white).
+fn bilevel_png(w: u32, h: u32, rows: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+        out.extend((data.len() as u32).to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend(kind);
+        out.extend(data);
+        out.extend(crc.sum().to_be_bytes());
+    };
+    let stride = w.div_ceil(8) as usize;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    for row in rows.chunks(stride).take(h as usize) {
+        z.write_all(&[0]).unwrap(); // filter: none
+        z.write_all(row).unwrap();
+    }
+    let mut ihdr = [w.to_be_bytes(), h.to_be_bytes()].concat();
+    ihdr.extend([1, 0, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &z.finish().unwrap());
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Every image XObject in a PDF: its /BitsPerComponent and decoded samples.
+fn image_depths(bytes: &[u8]) -> Vec<(i32, Vec<u8>)> {
+    use craft_pdf::syntax::object::Name;
+    let pdf = craft_pdf::syntax::Pdf::new(bytes.to_vec()).expect("parse");
+    pdf.objects()
+        .into_iter()
+        .filter_map(|o| o.into_stream())
+        .filter(|s| s.dict().get::<Name>("Subtype").is_some_and(|n| n.as_str() == "Image"))
+        .map(|s| (s.dict().get::<i32>("BitsPerComponent").unwrap_or(0), s.decoded().expect("decode").into_owned()))
+        .collect()
+}
+
+/// Scanned line art is placed as 1-bit TIFFs (and PNGs). A bitmap image is drawn by painting its
+/// swatch (black by default) through its coverage, white transparent (#3379), and the coverage
+/// went in as 8-bit samples decoded from RGBA: eight times the samples, and past the decode
+/// budget at 2400 ppi. It stays 1-bit, the scan's own pixels with 1 for ink, whatever the
+/// standard, and is never JPEG-recompressed.
+#[test]
+fn one_bit_line_art_stays_one_bit() {
+    // 13 × 3, not a whole number of bytes wide: rows are padded to a byte.
+    let rows: Vec<u8> = vec![0b1010_1010, 0b1101_0000, 0b0000_0000, 0b0000_0000, 0b1111_1111, 0b1111_1000];
+    for (name, file) in [("TIFF", bilevel_tiff(13, 3, &rows)), ("PNG", bilevel_png(13, 3, &rows))] {
+        let mut d = doc_with_text("x");
+        place(&mut d, file, (13, 3));
+        for (standard, compress_images) in [(Standard::None, false), (Standard::PdfX4, false), (Standard::None, true)] {
+            let r = export_pdf_with_report(&d, &Cache::new(), &PdfOptions { standard, compress_images, ..Default::default() }).unwrap();
+            assert!(r.warnings.is_empty(), "{name} {standard:?}: {:?}", r.warnings);
+            assert!(String::from_utf8_lossy(&r.bytes).contains("/SMask"), "{name} {standard:?}: white stays transparent");
+            let images = image_depths(&r.bytes);
+            assert_eq!(images.len(), 1, "{name} {standard:?}");
+            assert_eq!(images[0].0, 1, "{name} {standard:?} compress {compress_images}: BitsPerComponent");
+            // Padding bits are don't-care: compare the image's own 13 pixels per row. The file's
+            // 1 is white; the coverage's 1 is ink.
+            for y in 0..3 {
+                for x in 0..13 {
+                    let bit = |b: &[u8]| b[y * 2 + x / 8] & (0x80 >> (x % 8)) != 0;
+                    assert_ne!(bit(&images[0].1), bit(&rows), "{name} {standard:?} pixel {x},{y}");
+                }
+            }
+        }
+    }
 }
 
 /// A placed CMYK TIFF went into PDFs as DeviceRGB (#35): 100% K became RGB black, which the
@@ -1444,7 +1561,8 @@ fn uncoloured_one_bit_tiff_exports_with_transparent_white() {
 
     let mut d = doc_with_text("underneath");
     place(&mut d, tiff, (8, 1));
-    let expected_mask = vec![0, 0, 0, 0, 255, 255, 255, 255];
+    // One bit a pixel, 1 for ink: 0 for the four white pixels, 1 for the four black ones.
+    let expected_mask = vec![0b0000_1111];
 
     for (standard, compress_images) in [(Standard::None, false), (Standard::None, true), (Standard::PdfX4, false), (Standard::PdfA2b, false)] {
         let opts = PdfOptions { standard, compress_images, compress: false, created: Some(1_700_000_000), ..Default::default() };
